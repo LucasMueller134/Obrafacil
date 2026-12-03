@@ -78,6 +78,9 @@ flutter:
     - assets/3d/maquete.json
     - assets/3d/reserva/claro/
     - assets/3d/reserva/escuro/
+    # Texturas dos materiais (tool/texturizar_maquete.dart), para a maquete
+    # gerada da planta não ter de criá-las no aparelho.
+    - assets/3d/texturas/
     # O ícone da splash nativa, de novo na abertura do app (continua a
     # splash sem pulo).
     - assets/icone/splash.png

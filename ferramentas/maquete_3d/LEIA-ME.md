@@ -42,6 +42,25 @@ intermediários), `--folha` (folha de contato), `--blend` (salva o .blend para
 depuração). A exportação é determinística: rodar de novo gera o mesmo glb,
 byte a byte.
 
+### Texturas (depois de regenerar o glb)
+
+O Blender exporta os materiais com cor lisa. As texturas (reboco, concreto,
+bloco, madeira, pisos com rejunte, calçada, grama, granito, telha) são
+feitas em código, em `obra_facil/lib/design/maquete/gerador/texturas.dart`,
+e postas no glb por `texturizar_glb.dart` (coordenadas por projeção em
+caixa, textura de cor e de relevo). Depois de regenerar o glb, ou de mudar
+as texturas, rode (só precisa do Dart, sem `pub get`):
+
+```sh
+cd obra_facil
+dart tool/texturizar_maquete.dart   # glb + assets/3d/texturas/
+```
+
+O mesmo código texturiza a maquete gerada da planta no aparelho, lendo as
+imagens prontas de `assets/3d/texturas/`. O teste
+`test/design/maquete/texturizar_glb_test.dart` falha se o glb ou essas
+imagens ficarem desatualizados.
+
 ## Coordenadas
 
 * 1 unidade = 1 metro, Y para cima (glTF), frente da casa (rua) em +Z.

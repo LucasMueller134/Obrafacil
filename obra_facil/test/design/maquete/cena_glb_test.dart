@@ -126,6 +126,22 @@ void main() {
       expect(materiais[nome], 'physicallyBased', reason: nome);
     }
     expect(materiais['fantasma'], 'unlit');
+    // Materiais de construção chegam com a textura de cor e a de relevo (o
+    // importador do build decodificou os PNG embutidos no glb).
+    final porNomeDoMaterial = {
+      for (final r in doc.resources.values)
+        if (r is MaterialResource) r.name: r,
+    };
+    for (final nome in ['reboco', 'concreto', 'bloco_ceramico', 'tinta', 'madeira_porta', 'calcada']) {
+      final m = porNomeDoMaterial[nome];
+      expect(m, isNotNull, reason: nome);
+      for (final chave in ['baseColorTexture', 'normalTexture']) {
+        final ref = m!.properties[chave];
+        expect(ref, isA<ResourceRefValue>(), reason: '$nome.$chave');
+        expect(doc.resources[(ref! as ResourceRefValue).id], isA<TextureResource>(),
+            reason: '$nome.$chave');
+      }
+    }
     // Toda peça de fase tem malha (o plano esconde/escala o próprio nó).
     for (final etapas in PlanoMaquete.etapasPorFase) {
       for (final e in etapas) {

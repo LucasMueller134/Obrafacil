@@ -2,11 +2,14 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show rootBundle;
 
 import '../../models/planta_obra.dart';
 import 'gerador/gerador_maquete.dart';
 import 'gerador/interior.dart' show LuzDoTeto;
 import 'gerador/glb.dart';
+import 'gerador/texturas.dart';
+import 'gerador/texturizar_glb.dart';
 import 'plano_maquete.dart';
 
 /// Onde a câmera da maquete fica, já em coordenadas do flutter_scene (o Z
@@ -122,12 +125,34 @@ final class FontePlanta extends FonteMaquete {
     final pronta = _cache[_json];
     if (pronta != null) return pronta;
     if (_cache.length >= 4) _cache.remove(_cache.keys.first);
-    final futura = compute(_gerar, _json);
+    final futura = _texturas().then((t) => compute(_gerar, (_json, t)));
     _cache[_json] = futura;
     // Uma geração que falhou não fica guardada.
     futura.then<void>((_) {}, onError: (Object _) => _cache.remove(_json));
     return futura;
   }
+
+  /// As texturas prontas dos assets (assets/3d/texturas/, gravadas pelo
+  /// tool/texturizar_maquete.dart), lidas uma vez. Gerar no aparelho levaria
+  /// alguns segundos a cada maquete; se a leitura falhar, o isolate gera.
+  static Future<Map<String, TexturaGerada>>? _lidas;
+  static Future<Map<String, TexturaGerada>> _texturas() => _lidas ??= () async {
+        try {
+          final medias = jsonDecode(await rootBundle.loadString('${Texturas.pasta}/texturas.json')) as Map<String, dynamic>;
+          return {
+            for (final MapEntry(key: nome, value: media) in medias.entries)
+              nome: TexturaGerada(
+                nome,
+                Uint8List.sublistView(await rootBundle.load('${Texturas.pasta}/${nome}_cor.png')),
+                Uint8List.sublistView(await rootBundle.load('${Texturas.pasta}/${nome}_relevo.png')),
+                (media as num).toDouble(),
+              ),
+          };
+        } catch (e) {
+          debugPrint('maquete: texturas dos assets indisponíveis ($e), gerando no aparelho');
+          return const <String, TexturaGerada>{};
+        }
+      }();
 
   /// Esquece as maquetes geradas (testes).
   @visibleForTesting
@@ -147,14 +172,16 @@ class MaquetePronta {
   final List<LuzDoTeto> luzes;
 }
 
-MaquetePronta _gerar(String pedido) {
+MaquetePronta _gerar((String, Map<String, TexturaGerada>) entrada) {
+  final (pedido, texturas) = entrada;
+  Texturas.usar(texturas);
   final interior = pedido.startsWith('I');
   final planta = PlantaObra.fromMap(
       jsonDecode(pedido.substring(1)) as Map<String, dynamic>);
   final m = GeradorMaquete.gerar(planta, interior: interior);
   final (mn, mx) = m.modelo.limites;
   return MaquetePronta(
-    escreverGlb(m.modelo),
+    texturizarGlb(escreverGlb(m.modelo)),
     EnquadramentoMaquete.paraLimites(mn, mx),
     m.modelo.triangulos,
     luzes: m.luzes,
