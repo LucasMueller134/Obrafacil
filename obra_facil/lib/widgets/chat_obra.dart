@@ -2,12 +2,18 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:provider/provider.dart';
 
 import '../design/design.dart';
+import '../models/models.dart';
+import '../services/firestore_service.dart';
+import '../services/ia/aplicar_cronograma_ia.dart';
 import '../services/ia/assistente_ia_servidor.dart';
 import '../services/ia/perguntas_obra_service.dart';
 import '../services/ia/resumo_obra_ia.dart';
 import '../services/ia/voz_service.dart';
+import '../utils/formatters.dart';
+import 'texto_formatado.dart';
 
 /// Conversa com o assistente da obra — usada pela equipe no relatório e
 /// pelo cliente na área dele.
@@ -24,9 +30,15 @@ class ChatObra extends StatefulWidget {
   /// conforme o perfil. Sem ele: cliente no [modoCliente], senão dono.
   final String? perfil;
 
-  /// A IA do servidor, para o que as regras não entendem. Sem endereço no
-  /// build (IA_URL), fica desligada e o chat é só regras, offline.
+  /// A IA do servidor, que responde toda pergunta quando está ligada
+  /// (analisa a obra, faz relatório, propõe cronograma). Sem endereço no
+  /// build (IA_URL), fica desligada e o chat é só regras, offline. Se ela
+  /// não responder (sem internet, servidor fora), as regras respondem.
   final AssistenteIaServidor? ia;
+
+  /// Grava uma fase do cronograma (os testes trocam). Sem ele, usa o
+  /// FirestoreService da árvore.
+  final Future<void> Function(CronogramaFaseModel fase)? salvarFase;
 
   const ChatObra({
     super.key,
@@ -34,6 +46,7 @@ class ChatObra extends StatefulWidget {
     this.modoCliente = false,
     this.perfil,
     this.ia,
+    this.salvarFase,
   });
 
   @override
@@ -47,23 +60,55 @@ class _ChatObraState extends State<ChatObra>
   final _voz = VozService();
   late final AssistenteIaServidor _ia = widget.ia ?? AssistenteIaServidor();
   bool _ouvindoVoz = false;
+
+  /// Propostas de cronograma já aplicadas e a que está sendo gravada.
+  final _aplicadas = <MensagemChat>{};
+  MensagemChat? _aplicando;
+
+  bool get _podeAplicar => !widget.modoCliente && (widget.perfil ?? 'dono') != 'cliente';
+
   late final List<MensagemChat> _mensagens = [
     MensagemChat(
-      widget.modoCliente
-          ? 'Olá! Sou o assistente da ${widget.dados.obra.nome}. Pergunte '
-              'à vontade sobre o andamento: em que fase está, o que foi '
-              'feito no canteiro, quais materiais estão sendo usados e '
-              'quando deve ficar pronto. 👷'
-          : 'Oi! Sou o assistente da ${widget.dados.obra.nome}. Pode '
-              'perguntar do seu jeito — "como está a obra?", "quando acaba '
-              'o cimento?", "quanto gastei essa semana?" — que eu respondo '
-              'com os dados reais, sem internet. Erro de digitação não me '
-              'assusta. 👷',
+      _ia.ligado
+          ? (widget.modoCliente
+              ? 'Olá! Sou o assistente da ${widget.dados.obra.nome}. Pergunte '
+                  'o que quiser sobre o andamento: em que fase está, o que '
+                  'foi feito, o que vem agora e quando fica pronta. Também '
+                  'faço um relatório da obra para você. 👷'
+              : 'Oi! Sou o assistente da ${widget.dados.obra.nome}. Analiso '
+                  'a obra com os dados reais: digo o que está atrasado, o que '
+                  'vai faltar e os próximos passos, faço relatório completo e '
+                  'monto um cronograma sob medida, que você aplica com um '
+                  'toque. Pode perguntar do seu jeito. 👷')
+          : (widget.modoCliente
+              ? 'Olá! Sou o assistente da ${widget.dados.obra.nome}. Pergunte '
+                  'à vontade sobre o andamento: em que fase está, o que foi '
+                  'feito no canteiro, quais materiais estão sendo usados e '
+                  'quando deve ficar pronto. 👷'
+              : 'Oi! Sou o assistente da ${widget.dados.obra.nome}. Pode '
+                  'perguntar do seu jeito — "como está a obra?", "quando acaba '
+                  'o cimento?", "quanto gastei essa semana?" — que eu respondo '
+                  'com os dados reais, sem internet. Erro de digitação não me '
+                  'assusta. 👷'),
       deUsuario: false,
-      sugestoes: widget.modoCliente
-          ? PerguntasObraService.sugestoesCliente
-          : PerguntasObraService.sugestoesIniciais,
+      sugestoes: _ia.ligado
+          ? (widget.modoCliente ? _sugestoesIaCliente : _sugestoesIa)
+          : (widget.modoCliente
+              ? PerguntasObraService.sugestoesCliente
+              : PerguntasObraService.sugestoesIniciais),
     ),
+  ];
+
+  static const _sugestoesIa = [
+    'Quais os próximos passos?',
+    'Faz um relatório completo da obra',
+    'Monta um cronograma para terminar no prazo',
+    'Vai estourar o orçamento?',
+  ];
+  static const _sugestoesIaCliente = [
+    'Como está a obra?',
+    'Quando fica pronta?',
+    'Faz um relatório da obra para mim',
   ];
 
   @override
@@ -81,48 +126,109 @@ class _ChatObraState extends State<ChatObra>
   void _enviar(String texto) {
     final pergunta = texto.trim();
     if (pergunta.isEmpty) return;
-    final resposta = PerguntasObraService.responder(
-      pergunta,
-      widget.dados,
-      modoCliente: widget.modoCliente,
-    );
-    final perguntarIa = resposta.intencao == 'nao_sei' && _ia.ligado;
     final historico = [
-      for (final m in _mensagens.skip(1).toList().reversed.take(6).toList().reversed)
+      for (final m in _mensagens.skip(1).where((m) => !m.pensando).toList().reversed.take(6).toList().reversed)
         {'role': m.deUsuario ? 'user' : 'assistant', 'content': m.texto},
     ];
+    if (!_ia.ligado) {
+      final resposta = _dasRegras(pergunta);
+      setState(() {
+        _mensagens.add(MensagemChat(pergunta, deUsuario: true));
+        _mensagens.add(MensagemChat(resposta.texto, deUsuario: false, sugestoes: resposta.sugestoes));
+        _campoCtrl.clear();
+      });
+      _rolarParaOFim();
+      return;
+    }
+    final pensando = MensagemChat(
+        widget.modoCliente ? 'Olhando a obra…' : 'Analisando a obra…',
+        deUsuario: false,
+        pensando: true);
     setState(() {
       _mensagens.add(MensagemChat(pergunta, deUsuario: true));
-      _mensagens.add(perguntarIa
-          ? const MensagemChat('Não achei isso nas respostas rápidas. Perguntando à IA…',
-              deUsuario: false)
-          : MensagemChat(resposta.texto,
-              deUsuario: false, sugestoes: resposta.sugestoes));
+      _mensagens.add(pensando);
       _campoCtrl.clear();
     });
-    if (perguntarIa) unawaited(_perguntarIa(pergunta, resposta, historico));
+    unawaited(_perguntarIa(pergunta, pensando, historico));
     _rolarParaOFim();
   }
 
-  /// As regras não entenderam: a IA do servidor responde com o resumo da
-  /// obra. Se ela falhar (sem internet, servidor fora), fica a resposta das
-  /// regras.
+  RespostaObra _dasRegras(String pergunta) =>
+      PerguntasObraService.responder(pergunta, widget.dados, modoCliente: widget.modoCliente);
+
+  /// A IA do servidor responde com o resumo da obra. Se ela falhar (sem
+  /// internet, servidor fora), as regras do aparelho respondem.
   Future<void> _perguntarIa(
-      String pergunta, RespostaObra dasRegras, List<Map<String, String>> historico) async {
-    final indice = _mensagens.length - 1;
+      String pergunta, MensagemChat pensando, List<Map<String, String>> historico) async {
     final ia = await _ia.perguntar(
       pergunta: pergunta,
       perfil: widget.perfil ?? (widget.modoCliente ? 'cliente' : 'dono'),
       obra: resumoObraParaIa(widget.dados, modoCliente: widget.modoCliente),
       historico: historico,
     );
-    if (!mounted || indice >= _mensagens.length) return;
+    final indice = _mensagens.indexOf(pensando);
+    if (!mounted || indice < 0) return;
+    final regras = ia == null ? _dasRegras(pergunta) : null;
     setState(() {
       _mensagens[indice] = ia != null
-          ? MensagemChat(ia.texto, deUsuario: false)
-          : MensagemChat(dasRegras.texto, deUsuario: false, sugestoes: dasRegras.sugestoes);
+          ? MensagemChat(ia.texto,
+              deUsuario: false, cronograma: _podeAplicar ? ia.cronograma : null)
+          : MensagemChat(regras!.texto, deUsuario: false, sugestoes: regras.sugestoes);
     });
     _rolarParaOFim();
+  }
+
+  /// Aplica a proposta de cronograma da IA, depois de a pessoa confirmar.
+  Future<void> _aplicarCronograma(MensagemChat msg) async {
+    final proposta = msg.cronograma;
+    if (proposta == null || _aplicando != null) return;
+    final obra = widget.dados.obra;
+    final plano = planoCronograma(proposta, widget.dados.cronograma, obra.id);
+    if (plano.vazio) {
+      mostrarAviso(context, 'O cronograma já está assim.');
+      setState(() => _aplicadas.add(msg));
+      return;
+    }
+    final partes = [
+      if (plano.atualizadas > 0) '${plano.atualizadas} ${plano.atualizadas == 1 ? 'fase muda' : 'fases mudam'} de data',
+      if (plano.novas > 0) '${plano.novas} ${plano.novas == 1 ? 'fase nova entra' : 'fases novas entram'}',
+    ];
+    final termino = proposta.termino;
+    final aviso = termino.isAfter(obra.previsaoTermino)
+        ? '\n\nAtenção: a proposta termina em ${Formatters.data(termino)}, depois do término '
+            'previsto da obra (${Formatters.data(obra.previsaoTermino)}).'
+        : '';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Aplicar no cronograma?'),
+        content: Text('${partes.isEmpty ? 'A ordem das fases muda' : partes.join(' e ')}. '
+            'O andamento (%) de cada fase continua o mesmo e nenhuma fase é '
+            'apagada.$aviso'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Aplicar')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final salvar = widget.salvarFase ?? context.read<FirestoreService>().salvarFase;
+    setState(() => _aplicando = msg);
+    try {
+      for (final f in plano.gravar) {
+        await salvar(f);
+      }
+      if (!mounted) return;
+      unawaited(Tato.confirmar());
+      setState(() => _aplicadas.add(msg));
+      mostrarAviso(context, 'Cronograma atualizado.');
+    } catch (_) {
+      if (!mounted) return;
+      unawaited(Tato.erro());
+      mostrarAviso(context, 'Não deu para gravar o cronograma agora. Tente de novo.');
+    } finally {
+      if (mounted) setState(() => _aplicando = null);
+    }
   }
 
   void _rolarParaOFim() {
@@ -198,6 +304,11 @@ class _ChatObraState extends State<ChatObra>
                 msg: msg,
                 mostrarSugestoes: i == _mensagens.length - 1,
                 onSugestao: _enviar,
+                aplicada: _aplicadas.contains(msg),
+                aplicando: identical(_aplicando, msg),
+                onAplicar: msg.cronograma != null && _podeAplicar
+                    ? () => unawaited(_aplicarCronograma(msg))
+                    : null,
               )
                   .animate()
                   .fadeIn(duration: context.duracao(Movimento.medio))
@@ -265,19 +376,31 @@ class MensagemChat {
   final bool deUsuario;
   final List<String> sugestoes;
 
+  /// Cronograma proposto pela IA nesta resposta (mostra o botão Aplicar).
+  final PropostaCronograma? cronograma;
+
+  /// Aviso de "pensando" enquanto a IA responde (não vai no histórico).
+  final bool pensando;
+
   const MensagemChat(this.texto,
-      {required this.deUsuario, this.sugestoes = const []});
+      {required this.deUsuario, this.sugestoes = const [], this.cronograma, this.pensando = false});
 }
 
 class _Bolha extends StatelessWidget {
   final MensagemChat msg;
   final bool mostrarSugestoes;
   final void Function(String) onSugestao;
+  final VoidCallback? onAplicar;
+  final bool aplicada;
+  final bool aplicando;
 
   const _Bolha({
     required this.msg,
     required this.mostrarSugestoes,
     required this.onSugestao,
+    this.onAplicar,
+    this.aplicada = false,
+    this.aplicando = false,
   });
 
   @override
@@ -295,13 +418,31 @@ class _Bolha extends StatelessWidget {
             : Border.all(color: c.traco, width: Traco.fino),
         borderRadius: Raio.cantoPequeno,
       ),
-      child: Text(
-        msg.texto,
-        style: Tipografia.corpo.copyWith(
-          color: msg.deUsuario ? c.sobreGrafite : c.grafite,
-          height: 1.4,
-        ),
-      ),
+      child: msg.deUsuario
+          ? Text(
+              msg.texto,
+              style: Tipografia.corpo.copyWith(color: c.sobreGrafite, height: 1.4),
+            )
+          : msg.pensando
+              ? Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: c.marca),
+                    ),
+                    const SizedBox(width: Espaco.e8),
+                    Flexible(
+                      child: Text(msg.texto,
+                          style: Tipografia.corpo.copyWith(color: c.grafite2, height: 1.4)),
+                    ),
+                  ],
+                )
+              : TextoFormatado(
+                  msg.texto,
+                  estilo: Tipografia.corpo.copyWith(color: c.grafite, height: 1.4),
+                ),
     );
 
     return Padding(
@@ -331,6 +472,16 @@ class _Bolha extends StatelessWidget {
               Flexible(child: bolha),
             ],
           ),
+          if (msg.cronograma != null && onAplicar != null)
+            Padding(
+              padding: const EdgeInsets.only(top: Espaco.e8, left: 40),
+              child: _PropostaCronograma(
+                proposta: msg.cronograma!,
+                aplicada: aplicada,
+                aplicando: aplicando,
+                onAplicar: onAplicar!,
+              ),
+            ),
           if (mostrarSugestoes && msg.sugestoes.isNotEmpty)
             Padding(
               padding:
@@ -349,6 +500,65 @@ class _Bolha extends StatelessWidget {
                 ],
               ),
             ),
+        ],
+      ),
+    );
+  }
+}
+
+/// As fases que a IA propôs, com as datas, e o botão para aplicar.
+class _PropostaCronograma extends StatelessWidget {
+  final PropostaCronograma proposta;
+  final bool aplicada;
+  final bool aplicando;
+  final VoidCallback onAplicar;
+
+  const _PropostaCronograma({
+    required this.proposta,
+    required this.aplicada,
+    required this.aplicando,
+    required this.onAplicar,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.cores;
+    return Container(
+      constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.8),
+      padding: const EdgeInsets.all(Espaco.e12),
+      decoration: BoxDecoration(
+        color: c.papel,
+        border: Border.all(color: c.traco, width: Traco.fino),
+        borderRadius: Raio.cantoPequeno,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Cronograma proposto',
+              style: Tipografia.apoio.copyWith(color: c.grafite, fontWeight: FontWeight.w700)),
+          const SizedBox(height: Espaco.e8),
+          for (final f in proposta.fases)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                      child: Text(f.nome, style: Tipografia.apoio.copyWith(color: c.grafite))),
+                  const SizedBox(width: Espaco.e8),
+                  Text('${Formatters.dataCurta(f.inicio)} a ${Formatters.dataCurta(f.fim)}',
+                      style: Tipografia.apoio.copyWith(color: c.grafite2)),
+                ],
+              ),
+            ),
+          const SizedBox(height: Espaco.e8),
+          BotaoContorno(
+            rotulo: aplicada ? 'Aplicado no cronograma' : 'Aplicar no cronograma',
+            icone: aplicada ? Icons.check : Icons.event_available_outlined,
+            expandir: true,
+            carregando: aplicando,
+            aoTocar: aplicada || aplicando ? null : onAplicar,
+          ),
         ],
       ),
     );

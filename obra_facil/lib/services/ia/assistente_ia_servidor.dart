@@ -9,11 +9,58 @@ class RespostaIa {
   final String texto;
   final String? respostaId;
 
-  const RespostaIa(this.texto, {this.respostaId});
+  /// Cronograma que a IA propôs (só para dono e mestre). Nada muda no app
+  /// até a pessoa tocar em "Aplicar no cronograma".
+  final PropostaCronograma? cronograma;
+
+  const RespostaIa(this.texto, {this.respostaId, this.cronograma});
+}
+
+/// Uma fase da proposta: o servidor já calculou as datas.
+class FasePropostaIa {
+  final int ordem;
+  final String nome;
+  final DateTime inicio;
+  final DateTime fim;
+
+  const FasePropostaIa(
+      {required this.ordem, required this.nome, required this.inicio, required this.fim});
+}
+
+class PropostaCronograma {
+  final List<FasePropostaIa> fases;
+
+  const PropostaCronograma(this.fases);
+
+  DateTime get termino => fases.map((f) => f.fim).reduce((a, b) => a.isAfter(b) ? a : b);
+
+  /// Lê o campo `cronograma` da resposta do servidor. Qualquer coisa fora do
+  /// formato devolve null (a resposta em texto continua valendo).
+  static PropostaCronograma? deJson(Object? j) {
+    if (j is! Map || j['fases'] is! List) return null;
+    final fases = <FasePropostaIa>[];
+    for (final f in j['fases'] as List) {
+      if (f is! Map) return null;
+      final nome = f['nome'];
+      final ini = DateTime.tryParse('${f['inicio']}');
+      final fim = DateTime.tryParse('${f['fim']}');
+      if (nome is! String || nome.trim().isEmpty || ini == null || fim == null || fim.isBefore(ini)) {
+        return null;
+      }
+      fases.add(FasePropostaIa(
+          ordem: f['ordem'] is int ? f['ordem'] as int : fases.length + 1,
+          nome: nome.trim(),
+          inicio: ini,
+          fim: fim));
+    }
+    return fases.isEmpty ? null : PropostaCronograma(fases);
+  }
 }
 
 /// Fala com a IA própria do assistente (modelo aberto no servidor do dono do
-/// projeto), para as perguntas que o assistente de regras não entende.
+/// projeto). Ela responde toda pergunta do chat quando está ligada: analisa
+/// a obra, faz relatório e propõe cronograma. As regras do aparelho ficam
+/// para quando ela não responde.
 ///
 /// O endereço vem do build: `--dart-define=IA_URL=https://...`. Sem ele, fica
 /// desligado e o app segue só com as regras, offline. A identidade é o token
@@ -74,7 +121,9 @@ class AssistenteIaServidor {
       if (resp.statusCode != 200) return null;
       final d = jsonDecode(corpo);
       if (d is! Map || d['texto'] is! String || (d['texto'] as String).trim().isEmpty) return null;
-      return RespostaIa((d['texto'] as String).trim(), respostaId: d['resposta_id'] as String?);
+      return RespostaIa((d['texto'] as String).trim(),
+          respostaId: d['resposta_id'] as String?,
+          cronograma: PropostaCronograma.deJson(d['cronograma']));
     } catch (_) {
       return null;
     } finally {
