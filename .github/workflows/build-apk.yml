@@ -127,6 +127,7 @@ jobs:
               signingConfigs {
                   create("fixa") {
                       storeFile = file("obra-na-mao.jks")
+                      storeType = "pkcs12"
                       storePassword = System.getenv("ANDROID_KEYSTORE_SENHA")
                       keyAlias = "obranamao"
                       keyPassword = System.getenv("ANDROID_KEYSTORE_SENHA")
@@ -167,7 +168,8 @@ jobs:
           TEM_CHAVE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         run: |
           # Com a chave fixa, a impressão SHA-1 tem de ser a cadastrada no
-          # Firebase (senão o login com Google falha no celular).
+          # Firebase (senão o login com Google falha no celular). Chave
+          # trocada em 2026-12-03 (a anterior, 25d0dbaa..., se perdeu).
           APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
           if [ ! -x "$APKSIGNER" ]; then
             echo "::warning::apksigner não encontrado; assinatura não conferida."
@@ -175,7 +177,7 @@ jobs:
           fi
           "$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk | tee "$RUNNER_TEMP/assinatura.txt"
           if [ "$TEM_CHAVE" = "true" ]; then
-            grep -qi "SHA-1 digest: 25d0dbaaad3e688558d38c2d34650c0cd35ae00a" "$RUNNER_TEMP/assinatura.txt" \
+            grep -qi "SHA-1 digest: 807f2435cfa0658551597b00e5db378105474c4e" "$RUNNER_TEMP/assinatura.txt" \
               || { echo "::error::O APK não saiu com a chave fixa do app (SHA-1 diferente da cadastrada no Firebase)."; exit 1; }
           fi
 
